@@ -6,6 +6,11 @@ import { updateFeedbacks } from './feedback.js'
 import { updatePresets } from './presets.js'
 import { updateVariables } from './variables.js'
 
+const IDLE_POLL = 5000
+const RECONNECT_MIN = 15000
+const RECONNECT_MAX = 60000
+const SILENT_MESSAGE = 'Device is not responding - it may need a power cycle'
+
 class WebPresenter extends InstanceBase {
 	constructor(internal) {
 		super(internal)
@@ -17,7 +22,6 @@ class WebPresenter extends InstanceBase {
 	}
 
 	getConfigFields() {
-		console.log('config fields')
 		return [
 			{
 				type: 'static-text',
@@ -42,21 +46,14 @@ class WebPresenter extends InstanceBase {
 	}
 
 	async destroy() {
-		if (this.timer) {
-			clearInterval(this.timer)
-			delete this.timer
-		}
+		this.stopPolling()
 
 		if (this.socket !== undefined) {
 			this.socket.destroy()
 		}
-
-		console.log('destroy', this.id)
 	}
 
 	async init(config) {
-		console.log('init WebPresenter')
-
 		this.config = config
 		this.request_id = 0
 		this.stash = []
@@ -67,8 +64,12 @@ class WebPresenter extends InstanceBase {
 		this.customPlatforms = []
 		this.timer = undefined
 		this.poll = false
-
-		console.log(this.config)
+		this.lastData = 0
+		this.lastReconnect = 0
+		this.reconnectDelay = RECONNECT_MIN
+		this.silent = false
+		this.lastPoll = 0
+		this.traceUntil = 0
 
 		this.updateActions()
 		this.updateVariables()
@@ -79,32 +80,50 @@ class WebPresenter extends InstanceBase {
 	}
 
 	initTCP() {
-		console.log('initTCP ' + this.config.host + ':' + this.config.port)
+		this.log('debug', 'initTCP ' + this.config.host + ':' + this.config.port)
 
-		this.receiveBuffer = ''
+		this.resetParser()
+		this.stopPolling()
 
 		if (this.socket !== undefined) {
 			this.socket.destroy()
 			delete this.socket
 		}
 
-		if (this.config.host) {
-			this.socket = new TCPHelper(this.config.host, this.config.port)
+		if (!this.config.host) {
+			this.updateStatus(InstanceStatus.BadConfig, 'Device IP is not set')
+			return
+		}
+
+		{
+			this.socket = new TCPHelper(this.config.host, this.config.port || 9977)
 
 			this.socket.on('status_change', (status, message) => {
-				this.updateStatus(status, message)
+				if (status === InstanceStatus.Ok && this.silent) {
+					// connected, but the device still isn't talking: don't show a misleading green status
+					this.updateStatus(InstanceStatus.ConnectionFailure, SILENT_MESSAGE)
+				} else {
+					this.updateStatus(status, message)
+				}
+				if (status !== InstanceStatus.Ok) {
+					// connection lost: stop polling and throw away any half-received reply
+					this.stopPolling()
+					this.resetParser()
+				}
 			})
 
 			this.socket.on('error', (err) => {
-				console.log('Network error', err)
 				this.log('error', 'Network error: ' + err.message)
 				this.updateStatus(InstanceStatus.ConnectionFailure, err.message)
-				this.poll = false
+				this.stopPolling()
 			})
 
 			this.socket.on('connect', () => {
-				console.log('Connected')
-				// poll every second
+				this.log('info', 'Connected to device')
+				this.lastData = Date.now()
+				this.resetParser()
+				// always make sure only ONE poll timer exists, even after many reconnects
+				this.stopPolling()
 				this.poll = true
 				this.timer = setInterval(this.dataPoller.bind(this), 1000)
 			})
@@ -114,14 +133,28 @@ class WebPresenter extends InstanceBase {
 				var i = 0,
 					line = '',
 					offset = 0
-				this.receiveBuffer += chunk
+				this.lastData = Date.now()
+				this.reconnectDelay = RECONNECT_MIN
+				if (this.silent) {
+					this.silent = false
+					this.log('info', 'The device is responding again')
+					this.updateStatus(InstanceStatus.Ok)
+				}
+				const text = chunk.toString()
+				// Diagnostics: show everything the device says except routine status replies,
+				// and show everything for 30 seconds after a command is sent. Secrets are hidden.
+				if (Date.now() < this.traceUntil || !text.startsWith('STREAM STATE:')) {
+					this.log('debug', 'received: ' + this.redact(text))
+				}
+				this.receiveBuffer += text
 
 				while ((i = this.receiveBuffer.indexOf('\n', offset)) !== -1) {
 					line = this.receiveBuffer.substr(offset, i - offset)
 					offset = i + 1
-					if (line.toString() != 'ACK') {
+					if (line.trim() == 'NACK' || line.trim() == 'NAK') {
+						this.log('warn', 'The device rejected the last command (NACK). Check the settings you sent.')
+					} else if (line.trim() != 'ACK') {
 						this.socket.emit('receiveline', line.toString())
-						// console.log(line.toString())
 					}
 				}
 
@@ -141,21 +174,62 @@ class WebPresenter extends InstanceBase {
 						obj[info.shift()] = info.join(':')
 					})
 
-					this.processDeviceInformation(cmd, obj)
+					try {
+						this.processDeviceInformation(cmd, obj)
+					} catch (e) {
+						this.log('warn', 'Could not process device reply "' + cmd + '": ' + e.message)
+					}
 
 					this.stash = []
 					this.command = null
 				} else if (line.length > 0) {
-					console.log('weird response from device: ' + line.toString() + ' ' + line.length)
+					this.log('debug', 'unexpected response from device: ' + line.toString())
 				}
 			})
 		}
 	}
 
+	redact(text) {
+		return String(text)
+			.replace(/(Stream Key|Password)\s*:[^\n]*/gi, '$1: ****')
+			.trim()
+			.replace(/\r?\n/g, ' | ')
+			.substring(0, 600)
+	}
+
+	safeSend(cmd) {
+		// socket.send() is asynchronous; make sure a failed write can never crash the module
+		try {
+			Promise.resolve(this.socket.send(cmd)).catch((e) => {
+				this.log('warn', 'Failed to send to device: ' + e.message)
+			})
+		} catch (e) {
+			this.log('warn', 'Failed to send to device: ' + e.message)
+		}
+	}
+
+	reconnect(reason) {
+		this.lastReconnect = Date.now()
+		this.log('warn', 'Reconnecting to device: ' + reason)
+		this.initTCP()
+	}
+
+	stopPolling() {
+		this.poll = false
+		if (this.timer) {
+			clearInterval(this.timer)
+			this.timer = undefined
+		}
+	}
+
+	resetParser() {
+		this.receiveBuffer = ''
+		this.stash = []
+		this.command = null
+	}
+
 	processDeviceInformation(key, data) {
-		console.log('device information process key : ' + key)
-		console.log('device information process data:')
-		console.info(data)
+		this.log('debug', 'device information received: ' + key)
 
 		if (key == 'IDENTITY') {
 			if (data['Label'] !== undefined) {
@@ -181,8 +255,6 @@ class WebPresenter extends InstanceBase {
 					this.formats.push({ id: m[i].trim(), label: m[i].trim() })
 				}
 
-				console.log('formats available from device:')
-				console.log(this.formats)
 				this.updateActions()
 			}
 
@@ -193,14 +265,13 @@ class WebPresenter extends InstanceBase {
 					this.quality.push({ id: q[i].trim(), label: q[i].trim() })
 				}
 
-				console.log('quality levels available from device:')
-				console.log(this.quality)
 				this.updateActions()
 			}
 
 			if (data['Available Default Platforms'] !== undefined) {
 				var p = data['Available Default Platforms'].split(',')
 				this.platforms = []
+				this.customPlatforms = []
 
 				for (var i = 0; i < p.length; i++) {
 					if (p[i].trim() == 'Custom URL H.264' || p[i].trim() == 'Custom URL H.265') {
@@ -210,8 +281,6 @@ class WebPresenter extends InstanceBase {
 					}
 				}
 
-				console.log('platforms available from device:')
-				console.log(this.platforms)
 				this.updateActions()
 			}
 
@@ -226,8 +295,6 @@ class WebPresenter extends InstanceBase {
 					this.platforms.push({ id: p[i].trim(), label: p[i].trim() })
 				}
 
-				console.log('platforms available from device:')
-				console.log(this.platforms)
 				this.updateActions()
 			}
 
@@ -261,33 +328,47 @@ class WebPresenter extends InstanceBase {
 		}
 
 		if (key == 'STREAM STATE') {
+			// The device sends partial updates (for example only "Status: Connecting"), so only
+			// change the values that are actually present in this block.
+			const values = {}
+
 			if (data['Status'] !== undefined) {
 				this.streaming = data['Status']
+				values.stream_state = this.streaming
+			}
+
+			if (data['Duration'] !== undefined) {
 				this.duration = data['Duration']
+				values.stream_duration = this.duration
+				values.stream_duration_HH = this.duration.substring(3, 5)
+				values.stream_duration_MM = this.duration.substring(6, 8)
+				values.stream_duration_SS = this.duration.substring(9, 11)
+			}
+
+			if (data['Bitrate'] !== undefined) {
 				this.bitrate = data['Bitrate']
+				values.stream_bitrate = this.bitrate
+			}
+
+			if (data['Cache Used'] !== undefined) {
 				this.cache = data['Cache Used']
+				values.cache = this.cache
+			}
 
-				this.setVariableValues({
-					stream_state: this.streaming,
-					stream_duration: this.duration,
-					stream_duration_HH: this.duration.substring(3, 5),
-					stream_duration_MM: this.duration.substring(6, 8),
-					stream_duration_SS: this.duration.substring(9, 11),
-					stream_bitrate: this.bitrate,
-					cache: this.cache,
-				})
+			if (Object.keys(values).length > 0) {
+				this.setVariableValues(values)
+			}
 
+			if (data['Status'] !== undefined) {
 				this.checkFeedbacks('streaming_state')
 			}
 		}
 	}
 
 	async configUpdated(config) {
-		console.log('configUpdated')
-
 		let resetConnection = false
 
-		if (this.config.host != config.host) {
+		if (this.config.host != config.host || this.config.port != config.port) {
 			resetConnection = true
 		}
 
@@ -304,21 +385,41 @@ class WebPresenter extends InstanceBase {
 	}
 
 	sendCommand(cmd) {
-		this.log('debug', 'sending: ' + cmd)
 		if (cmd !== undefined) {
-			if (this.socket !== undefined) {
-				this.socket.send(cmd)
+			this.log('debug', 'sending: ' + this.redact(cmd))
+			this.traceUntil = Date.now() + 30000
+			if (this.socket !== undefined && this.socket.isConnected) {
+				this.safeSend(cmd)
 			} else {
-				this.log('warn', 'Socket not connected')
+				this.log('warn', 'Command not sent: not connected to the device')
 			}
 		}
 	}
 
 	dataPoller() {
-		if (this.socket !== undefined && this.poll) {
-			this.socket.send('STREAM STATE:\n\n')
-		} else {
-			this.log('debug', 'dataPoller - Socket not connected')
+		if (this.socket !== undefined && this.socket.isConnected && this.poll) {
+			// Watchdog: the device normally answers every second. If it goes quiet, the connection
+			// is stuck, so drop it and start a fresh one (at most once every 15 seconds).
+			const quietFor = Date.now() - this.lastData
+			if (quietFor > 8000 && Date.now() - this.lastReconnect > this.reconnectDelay) {
+				if (!this.silent) {
+					this.silent = true
+					this.log('warn', 'Connected, but the device is not responding. It may need a power cycle.')
+				}
+				this.updateStatus(InstanceStatus.ConnectionFailure, SILENT_MESSAGE)
+				// back off (15s, 30s, 60s, then every 60s) so a stuck device isn't hammered with new connections
+				this.reconnectDelay = Math.min(this.reconnectDelay * 2, RECONNECT_MAX)
+				this.reconnect('no reply from the device for ' + Math.round(quietFor / 1000) + ' seconds')
+				return
+			}
+			// The device pushes Status changes by itself; only Duration, Bitrate and Cache Used need
+			// polling. So poll every second while a stream is active, but only every 5 seconds when idle
+			// (this also acts as the heartbeat for the watchdog above).
+			const active = this.streaming && this.streaming !== 'Idle'
+			if (active || Date.now() - this.lastPoll >= IDLE_POLL) {
+				this.lastPoll = Date.now()
+				this.safeSend('STREAM STATE:\n\n')
+			}
 		}
 	}
 }
